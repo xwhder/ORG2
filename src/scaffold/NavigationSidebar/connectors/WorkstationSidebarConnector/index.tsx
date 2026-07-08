@@ -1,14 +1,31 @@
 import { RenameModal } from "@/src/scaffold/ModalSystem/variants";
 import { useAtom, useAtomValue, useSetAtom } from "jotai";
-import { Search } from "lucide-react";
+import { Cloud, Search } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useLocation, useNavigate } from "react-router-dom";
 
 import { type ProjectOrg, projectApi } from "@src/api/http/project";
 import type { WorkspaceRecord } from "@src/api/tauri/workspace";
+import type { SelectOption } from "@src/components/Select";
 import { ROUTES } from "@src/config/routes";
-import { useCollaborationMetadataSync } from "@src/features/TeamCollaboration/useCollaborationMetadataSync";
+import CloudSessionShareDialog from "@src/features/Org2Cloud/CloudSessionShareDialog";
+import { useCloudSessionShareDialog } from "@src/features/Org2Cloud/CloudSessionShareDialog/useCloudSessionShareDialog";
+import CloudShareImportDialog from "@src/features/Org2Cloud/CloudShareImportDialog";
+import CloudSyncLevelDialog from "@src/features/Org2Cloud/CloudSyncLevelDialog";
+import { useCloudSyncLevelDialog } from "@src/features/Org2Cloud/CloudSyncLevelDialog/useCloudSyncLevelDialog";
+import JoinCloudOrgDialog from "@src/features/Org2Cloud/JoinCloudOrgDialog";
+import {
+  buildCloudOrgSelectorValue,
+  org2CloudOrgsAtom,
+  parseCloudOrgSelectorValue,
+} from "@src/features/Org2Cloud/org2CloudOrgsAtom";
+import MoveToOrgDialog from "@src/features/TeamCollaboration/components/MoveToOrgDialog";
+import { useMoveToOrgDialog } from "@src/features/TeamCollaboration/components/MoveToOrgDialog/useMoveToOrgDialog";
+import {
+  cloudOrgIdsForSession,
+  sessionOrgTagsAtom,
+} from "@src/features/TeamCollaboration/sessionOrgTagsAtom";
 import { useRepoSelection } from "@src/hooks/git/useRepoSelection";
 import { useKeyVault } from "@src/hooks/keyVault";
 import { createLogger } from "@src/hooks/logger";
@@ -26,7 +43,6 @@ import {
   closeAndDestroyChatPanelTabAtom,
   openSessionInNewChatTabAtom,
 } from "@src/store/chatPanel/chatPanelTabsAtom";
-import { collabOrgsAtom } from "@src/store/collaboration/collabOrgsAtom";
 import type { Repo } from "@src/store/repo";
 import { repoMapAtom, reposAtom } from "@src/store/repo";
 import {
@@ -83,6 +99,7 @@ import {
 import { useProjectsWorkItemMenuItems } from "../useProjectsWorkItemMenuItems";
 import { useRenameSessionModal } from "../useRenameSessionModal";
 import { useSessionMenuItems } from "../useSessionMenuItems";
+import { buildSessionOrgFilterIds } from "../useSessionMenuItems/orgFilter";
 import { useWorkstationSidebarContextMenu } from "../useWorkstationSidebarContextMenu";
 import { useWorkstationSidebarHandlers } from "../useWorkstationSidebarHandlers";
 import {
@@ -92,6 +109,10 @@ import {
   sortSessionsByActivity,
 } from "../workstationSidebarData";
 import { useSidebarBottomRightActions } from "./bottomActions";
+import {
+  CLOUD_REMOTE_ITEM_PREFIX,
+  useCloudSessionsSection,
+} from "./cloudSessionsSection";
 import {
   FOLDERS_MY_AGENTS_COLLAPSE_SECTION_ID,
   FOLDERS_MY_AGENT_ORGS_COLLAPSE_SECTION_ID,
@@ -145,7 +166,8 @@ export const WorkstationSidebarConnector: React.FC = () => {
   const navigate = useNavigate();
   const sessions = useAtomValue(sessionsAtom);
   const sessionsLoading = useAtomValue(sessionLoadingAtom);
-  const collabOrgs = useAtomValue(collabOrgsAtom);
+  // Managed ORG2 Cloud orgs (the only team backend).
+  const cloudOrgs = useAtomValue(org2CloudOrgsAtom);
   const visitedSessions = useAtomValue(visitedSessionsAtom);
   const sessionCreatorDrafts = useAtomValue(sessionCreatorDraftListAtom);
   const activeSessionCreatorDraftId = useAtomValue(
@@ -306,6 +328,7 @@ export const WorkstationSidebarConnector: React.FC = () => {
   const createWorkItemLabel = tProjects("workItems.createWorkItem");
   const importGithubIssuesLabel = tProjects("githubIssuesImport.menuLabel");
   const addOrgLabel = t("collaboration.addOrg");
+  const manageOrgLabel = t("collaboration.manageOrg");
   const homeLabel = t("sidebar.tabs.build");
   const searchPlaceholder =
     activeSidebarKey === "projects"
@@ -315,25 +338,46 @@ export const WorkstationSidebarConnector: React.FC = () => {
         : t("sidebar.search.sessions");
   const noSearchResultsTitle = t("sidebar.empty.noSearchResults");
   const orgSelectorOptions = useMemo(() => {
-    const options = [
+    const options: SelectOption[] = [
       {
         value: DEFAULT_SESSION_ORG_ID,
         label: tProjects("orgs.personalOrg"),
       },
     ];
     const seenOrgIds = new Set([DEFAULT_SESSION_ORG_ID]);
+    // Cloud orgs render as their OWN `cloud:<orgId>` entries (with the badge)
+    // below. A local project-org alias (external_org_id → cloud org, created
+    // by ensureProjectOrgForCloudOrg) is an internal backing row for the
+    // collab outbox, NOT a user-facing org — hide it when its cloud
+    // counterpart is loaded, else it double-lists as a plain no-badge entry.
+    // Kept when the cloud list is empty (signed out / offline / mid-fetch) so
+    // the org's local project data stays reachable.
+    const loadedCloudOrgIds = new Set(cloudOrgs.map((org) => org.orgId));
     for (const org of projectOrgs) {
       if (seenOrgIds.has(org.id)) continue;
+      if (org.external_org_id && loadedCloudOrgIds.has(org.external_org_id)) {
+        continue;
+      }
       seenOrgIds.add(org.id);
       options.push({ value: org.id, label: org.name });
     }
-    for (const org of collabOrgs) {
-      if (seenOrgIds.has(org.id)) continue;
-      seenOrgIds.add(org.id);
-      options.push({ value: org.id, label: org.name });
+    // Managed ORG2 Cloud orgs — a visually distinct group appended AFTER the
+    // local entries. Values are namespaced `cloud:<orgId>` so they can never
+    // collide with local project-org ids or the scope-filter machinery.
+    for (const org of cloudOrgs) {
+      options.push({
+        value: buildCloudOrgSelectorValue(org.orgId),
+        label: (
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Cloud size={12} strokeWidth={2} className="shrink-0 text-text-3" />
+            <span className="min-w-0 truncate">{org.name}</span>
+          </span>
+        ),
+        dataTestId: `sidebar-cloud-org-option-${org.orgId}`,
+      });
     }
     return options;
-  }, [collabOrgs, projectOrgs, tProjects]);
+  }, [cloudOrgs, projectOrgs, tProjects]);
 
   const activeOrgId = useMemo(
     () =>
@@ -342,6 +386,68 @@ export const WorkstationSidebarConnector: React.FC = () => {
         : DEFAULT_SESSION_ORG_ID,
     [orgSelectorOptions, selectedOrgId]
   );
+
+  // Cloud imports/forks are stamped with the BARE cloud org id while the
+  // selector value is namespaced (`cloud:<id>`) — accept both. See
+  // orgFilter.ts.
+  const sessionFilterOrgIds = useMemo(
+    () => buildSessionOrgFilterIds(activeOrgId),
+    [activeOrgId]
+  );
+
+  const activeCloudOrg = useMemo(() => {
+    const cloudOrgId = parseCloudOrgSelectorValue(activeOrgId);
+    if (!cloudOrgId) return null;
+    return cloudOrgs.find((org) => org.orgId === cloudOrgId) ?? null;
+  }, [activeOrgId, cloudOrgs]);
+  const activeCloudOrgId = activeCloudOrg?.orgId ?? null;
+
+  // Sessions explicitly tagged into the active cloud org (MoveToOrgDialog)
+  // match the cloud scope even without a stamped orgId.
+  const sessionOrgTags = useAtomValue(sessionOrgTagsAtom);
+  const cloudTaggedSessionIds = useMemo(() => {
+    if (!activeCloudOrgId) return undefined;
+    const ids = new Set<string>();
+    for (const sessionId of Object.keys(sessionOrgTags)) {
+      if (
+        cloudOrgIdsForSession(sessionOrgTags, sessionId).includes(
+          activeCloudOrgId
+        )
+      ) {
+        ids.add(sessionId);
+      }
+    }
+    return ids;
+  }, [activeCloudOrgId, sessionOrgTags]);
+
+  // Per-org member filter for the cloud "Team sessions" section.
+  const [cloudMemberFilters, setCloudMemberFilters] = useState<
+    Map<string, string | null>
+  >(new Map());
+  const cloudMemberFilter = activeCloudOrgId
+    ? (cloudMemberFilters.get(activeCloudOrgId) ?? null)
+    : null;
+  const handleCloudMemberFilterChange = useCallback(
+    (ownerUserId: string | null) => {
+      if (!activeCloudOrgId) return;
+      setCloudMemberFilters((previous) =>
+        new Map(previous).set(activeCloudOrgId, ownerUserId)
+      );
+    },
+    [activeCloudOrgId]
+  );
+
+  const {
+    cloudMenuItems,
+    cloudThreadedLocalSessionIds,
+    handleCloudRemoteItemClick,
+    cloudMemberFilterDropdown,
+  } = useCloudSessionsSection({
+    orgId: activeCloudOrgId,
+    sessions,
+    memberFilter: cloudMemberFilter,
+    onMemberFilterChange: handleCloudMemberFilterChange,
+  });
 
   const {
     menuItems,
@@ -356,7 +462,11 @@ export const WorkstationSidebarConnector: React.FC = () => {
     groupByMode,
     untitledSession,
     searchQuery: sidebarSearchQueries.workstation,
-    selectedOrgId: activeOrgId,
+    selectedOrgIds: sessionFilterOrgIds,
+    extraSessionIds: cloudTaggedSessionIds,
+    // Threaded position wins: mine-rows shown inside a fork thread leave
+    // the flat local list (sessionMap keeps them for click routing).
+    excludedSessionIds: cloudThreadedLocalSessionIds,
     includeExternal,
     groupVisibleCounts,
     expandedSubagentParentIds,
@@ -367,7 +477,6 @@ export const WorkstationSidebarConnector: React.FC = () => {
     workItemMap: projectsWorkItemMap,
     linearWorkItemMap: projectsLinearWorkItemMap,
     localOrgMap: projectsLocalOrgMap,
-    cloudOrgMap: projectsCloudOrgMap,
     linearOrgMap: projectsLinearOrgMap,
     loading: projectsWorkItemsLoading,
     getLoadMoreGroupId: getProjectsLoadMoreGroupId,
@@ -382,8 +491,6 @@ export const WorkstationSidebarConnector: React.FC = () => {
     searchQuery: sidebarSearchQueries.projects,
     selectedOrgId: activeOrgId,
   });
-
-  useCollaborationMetadataSync();
 
   const rename = useRenameSessionModal();
   const activeSessionId = useAtomValue(workstationActiveSessionIdAtom) ?? "";
@@ -616,6 +723,7 @@ export const WorkstationSidebarConnector: React.FC = () => {
     tCommon,
     onOpenChatPanelTab: activateChatPanelTab,
     onCloseChatPanelTab: closeAndDestroyChatPanelTab,
+    onCloudRemoteItemClick: handleCloudRemoteItemClick,
   });
   const handleOpenInNewTab = useCallback(
     (sessionId: string) => {
@@ -641,6 +749,9 @@ export const WorkstationSidebarConnector: React.FC = () => {
     });
   }, []);
 
+  const moveToOrg = useMoveToOrgDialog();
+  const cloudSyncLevel = useCloudSyncLevelDialog();
+  const cloudShare = useCloudSessionShareDialog();
   const handleMenuItemContextMenu = useWorkstationSidebarContextMenu({
     sessionMap,
     rename,
@@ -649,6 +760,15 @@ export const WorkstationSidebarConnector: React.FC = () => {
     handleExportMarkdown,
     handleOpenInNewTab,
     handleTogglePin,
+    isMoveEligible: moveToOrg.isMoveEligible,
+    handleOpenMoveToOrg: moveToOrg.openMoveToOrg,
+    moveToOrgLabel: t("cloud.moveToOrg.menuItem"),
+    isCloudSyncLevelEligible: cloudSyncLevel.isSyncLevelEligible,
+    handleOpenCloudSyncLevel: cloudSyncLevel.openSyncLevel,
+    cloudSyncLevelLabel: t("cloud.syncLevel.menuItem"),
+    isCloudShareEligible: cloudShare.isCloudShareEligible,
+    handleOpenCloudShare: cloudShare.openCloudShare,
+    cloudShareLabel: t("cloud.share.menuItem"),
     tCommon,
   });
 
@@ -667,8 +787,17 @@ export const WorkstationSidebarConnector: React.FC = () => {
     unpinLabel: unpinFolderLabel,
   });
   const decoratedSessionSidebarMenuItems = useMemo(
-    () => decorateSessionRowActions(sessionSidebarMenuItems),
-    [decorateSessionRowActions, sessionSidebarMenuItems]
+    () =>
+      // Cloud scope: the fork-threaded "Team sessions" section trails the
+      // (org-filtered) local list. Appended AFTER row-action decoration —
+      // cloud rows carry their own Replay/Fork actions.
+      cloudMenuItems.length > 0
+        ? [
+            ...decorateSessionRowActions(sessionSidebarMenuItems),
+            ...cloudMenuItems,
+          ]
+        : decorateSessionRowActions(sessionSidebarMenuItems),
+    [cloudMenuItems, decorateSessionRowActions, sessionSidebarMenuItems]
   );
   const sidebarMenuItems =
     activeSidebarKey === "projects"
@@ -695,7 +824,6 @@ export const WorkstationSidebarConnector: React.FC = () => {
     navigateChatPanel,
     openProjectsLinearOrg,
     openProjectsLinearWorkItem: openProjectsLinearWorkItem,
-    projectsCloudOrgMap,
     projectsLinearOrgMap,
     projectsLinearWorkItemMap,
     projectsLocalOrgMap,
@@ -715,8 +843,48 @@ export const WorkstationSidebarConnector: React.FC = () => {
     setProjectsSelectedMenuItemId(COLLAB_ADD_ORG_MENU_ITEM_ID);
     navigateChatPanel({ kind: CHAT_PANEL_SURFACE_KIND.NEW_COLLAB_ORG });
   }, [navigateChatPanel, resetOpsControlStateForProjectsContent]);
+  // UX decision (scope vs. panel): picking an org in the selector ONLY
+  // switches the sidebar scope — it never navigates the chat panel. The org
+  // management panel opens via the explicit manage button next to the
+  // selector, rendered only while a CLOUD org is the active scope.
+  const handleOrgSelectorChange = useCallback((orgId: string) => {
+    // Picking an org ONLY switches the sidebar scope. A cloud scope shows
+    // the org's local sessions (stamped org id or explicit cloud tag) plus
+    // the fork-threaded "Team sessions" section (useCloudSessionsSection).
+    setSelectedOrgId(orgId);
+  }, []);
+  const handleManageActiveOrg = useCallback(() => {
+    // Cloud orgs open the CLOUD_ORG management panel; Personal / local
+    // project orgs have no management panel and therefore no button.
+    if (!activeCloudOrg) return;
+    resetOpsControlStateForProjectsContent();
+    navigateChatPanel({
+      kind: CHAT_PANEL_SURFACE_KIND.CLOUD_ORG,
+      cloudOrg: { orgId: activeCloudOrg.orgId },
+    });
+  }, [
+    activeCloudOrg,
+    navigateChatPanel,
+    resetOpsControlStateForProjectsContent,
+  ]);
   const renderSessionMenuItemWrapper =
     useRenderSessionMenuItemWrapper(sessionMap);
+  // Cloud teammate rows without published segments render disabled — the
+  // native title tooltip explains why (the row primitive has no tooltip
+  // slot of its own).
+  const renderWorkstationMenuItemWrapper = useCallback(
+    (item: NavigationMenuItem, node: React.ReactElement) => {
+      if (item.id.startsWith(CLOUD_REMOTE_ITEM_PREFIX) && item.disabled) {
+        return (
+          <div key={item.key} title={t("cloud.sidebar.notPublished")}>
+            {node}
+          </div>
+        );
+      }
+      return renderSessionMenuItemWrapper(item, node);
+    },
+    [renderSessionMenuItemWrapper, t]
+  );
   const renderProjectsMenuItemWrapper = useRenderProjectsMenuItemWrapper({
     projectsLinearWorkItemMap,
     projectsWorkItemMap,
@@ -776,7 +944,7 @@ export const WorkstationSidebarConnector: React.FC = () => {
       ? renderProjectsMenuItemWrapper
       : activeSidebarKey === "folders"
         ? undefined
-        : renderSessionMenuItemWrapper;
+        : renderWorkstationMenuItemWrapper;
   const allSectionIds = useMemo(
     () => getAllSectionIds(sidebarMenuItems),
     [sidebarMenuItems]
@@ -867,8 +1035,10 @@ export const WorkstationSidebarConnector: React.FC = () => {
             value={activeOrgId}
             options={orgSelectorOptions}
             addOrgLabel={addOrgLabel}
-            onChange={setSelectedOrgId}
+            manageLabel={manageOrgLabel}
+            onChange={handleOrgSelectorChange}
             onAddOrg={handleAddOrgFromSelector}
+            onManageOrg={activeCloudOrg ? handleManageActiveOrg : undefined}
           />
         }
         listTopPadding
@@ -889,6 +1059,31 @@ export const WorkstationSidebarConnector: React.FC = () => {
         onCancel={rename.onCancel}
         onConfirm={(newName) => rename.onConfirm(newName, sessionMap)}
       />
+      <MoveToOrgDialog
+        session={moveToOrg.moveDialogSession}
+        onClose={moveToOrg.closeMoveToOrg}
+      />
+      {/* Per-session cloud access ladder (§13.4): Off / Metadata only /
+          Full replay + visibility, per cloud org. */}
+      <CloudSyncLevelDialog
+        session={cloudSyncLevel.syncLevelSession}
+        onClose={cloudSyncLevel.closeSyncLevel}
+      />
+      {/* Cloud per-session shares (0012): directed grants + guest links. */}
+      <CloudSessionShareDialog
+        session={cloudShare.cloudShareSession}
+        orgs={cloudShare.cloudShareOrgs}
+        onClose={cloudShare.closeCloudShare}
+      />
+      {/* Consumes orgii://cloud/session share deep links (0012): resolve →
+          confirm → read-only guest import. */}
+      <CloudShareImportDialog />
+      {/* Consumes orgii://cloud/join invite deep links (ORG2 Cloud):
+          confirm → accept_invite → refresh org2CloudOrgsAtom. */}
+      <JoinCloudOrgDialog />
+      {/* Member-filter dropdown for the cloud "Team sessions" section,
+          anchored to its section-header action button. */}
+      {cloudMemberFilterDropdown}
     </>
   );
 };

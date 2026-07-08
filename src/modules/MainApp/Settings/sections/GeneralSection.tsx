@@ -43,6 +43,7 @@ import Button from "@src/components/Button";
 import Message from "@src/components/Message";
 import Select from "@src/components/Select";
 import Switch from "@src/components/Switch";
+import Org2CloudSection from "@src/features/Org2Cloud/Org2CloudSection";
 import { useTimezoneSelect } from "@src/hooks/geo";
 import {
   LANGUAGE_NAMES,
@@ -285,6 +286,7 @@ const GeneralTabBody: React.FC = () => {
 
   return (
     <>
+      <Org2CloudSection />
       <SectionContainer>
         <SectionRow label={t("common:common.language")}>
           <Select

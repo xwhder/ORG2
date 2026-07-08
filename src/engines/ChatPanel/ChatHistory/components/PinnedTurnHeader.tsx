@@ -3,6 +3,7 @@ import React, { memo, useCallback, useState } from "react";
 import { DETAIL_PANEL_TOKENS } from "@src/config/detailPanelTokens";
 import { CHAT_ITEM_PADDING_X } from "@src/engines/ChatPanel/blocks/primitives/config";
 import { loadSessionTurnBodyIntoStore } from "@src/engines/SessionCore/turns";
+import TurnCommentChrome from "@src/features/Org2Cloud/SessionComments/TurnCommentChrome";
 
 import UserChatItem from "../../ChatItems/UserChatItem";
 import ChatPinnedBars from "../../InputArea/components/ChatPinnedBars";
@@ -165,6 +166,14 @@ const PinnedTurnHeaderComponent: React.FC<PinnedTurnHeaderProps> = ({
             />
             {showPinnedBars && <ChatPinnedBars />}
           </div>
+        )}
+        {/* Per-turn cloud comment affordance. Turn pagination swaps the list
+            group header for `renderNoGroupHeader`, so the paginated round's
+            user message is shown HERE — mirror GroupHeaderRenderer's anchor
+            so round-scoped comments work in the default paginated view too
+            (TurnCommentChrome renders nothing off a cloud comment target). */}
+        {!hideUserMessage && header.event?.id && (
+          <TurnCommentChrome anchorEventId={header.event.id} />
         )}
         {showCollapseBar && turnId && (
           <TurnCollapsePinBar

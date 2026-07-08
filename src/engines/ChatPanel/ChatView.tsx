@@ -31,11 +31,13 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { useTranslation } from "react-i18next";
 
 import {
   type CoreSessionSummary,
   getOrgtrackSessionSummary,
 } from "@src/api/tauri/lineage";
+import Message from "@src/components/Message";
 import { DETAIL_PANEL_TOKENS } from "@src/config/detailPanelTokens";
 import { useShowInteractArea } from "@src/contexts/workspace/ChatContext";
 import { AgentMessageClampProvider } from "@src/engines/ChatPanel/blocks";
@@ -49,9 +51,14 @@ import type { SessionEvent } from "@src/engines/SessionCore/core/types";
 import { derivePlanApprovalViewState } from "@src/engines/SessionCore/derived/planDisplayEvents";
 import { useTodoSync } from "@src/engines/SessionCore/hooks/session/useTodoSync";
 import { AppType } from "@src/engines/Simulator/types/appTypes";
+import { SessionCommentsProvider } from "@src/features/Org2Cloud/SessionComments/SessionCommentsContext";
+import ForkConfirmDialog from "@src/features/TeamCollaboration/components/ForkConfirmDialog";
+import type { ForkImportedErrorKind } from "@src/features/TeamCollaboration/useForkImportedSession";
+import { useForkImportedSession } from "@src/features/TeamCollaboration/useForkImportedSession";
 import { useFileReviewSync } from "@src/hooks/fileReview";
 import { createLogger } from "@src/hooks/logger";
 import { useSessionWorkspaceSync } from "@src/hooks/session/useSessionWorkspaceSync";
+import { useSessionView } from "@src/hooks/ui/tabs/useSessionView";
 import {
   activeSessionIdAtom,
   loadSessions,
@@ -61,6 +68,7 @@ import type { Session } from "@src/store/session";
 import { canvasPreviewAtom } from "@src/store/session/canvasPreviewAtom";
 import {
   isSessionActiveAtom,
+  restoreToInputAtom,
   sessionRuntimeStatusAtom,
   streamRetryStatusAtom,
 } from "@src/store/session/cliSessionStatusAtom";
@@ -117,10 +125,18 @@ import { useQueueEditMode } from "./InputArea/hooks/useQueueEditMode";
 import { useJumpToSimulatorCanvas } from "./blocks/CanvasInlineCard/useJumpToSimulatorCanvas";
 import { useBrowserAddToConversationAction } from "./hooks/useBrowserAddToConversationAction";
 import { useFollowAgent } from "./hooks/useFollowAgent";
+import type { SubmitOverrideInput } from "./hooks/useInputArea/types";
+import { useUserIntentSubmit } from "./hooks/useWorkspaceChat/useUserIntentSubmit";
 
 const logger = createLogger("ChatView");
 
 const CHAT_FLOATING_COMPOSER_FALLBACK_INSET_PX = 72;
+
+const IMPORTED_FORK_ERROR_KEYS: Record<ForkImportedErrorKind, string> = {
+  retention: "collaboration.forkImported.retentionError",
+  gone: "collaboration.forkImported.goneError",
+  generic: "collaboration.forkImported.error",
+};
 const EMPTY_CHAT_EVENTS: SessionEvent[] = [];
 
 function formatPlanPillLabel(
@@ -544,6 +560,104 @@ const ChatView: React.FC<ChatViewProps> = memo(
     const handleAgentOrgMemberSessionJump =
       useAgentOrgMemberSessionJump(sessionId);
 
+    // ── Imported-session intercept-send (fork & continue) ──────────────────
+    // Imported teammate copies (`Session.importedFrom`) keep a fully
+    // writable composer, but they have no dispatch adapter — the send is
+    // intercepted here: confirm dialog → fork → the captured message becomes
+    // the fork's first send (which SessionService wraps with the one-shot
+    // handoff digest; do NOT bypass SessionService.sendMessage).
+    const { t: tNavigation } = useTranslation("navigation");
+    const { openSession } = useSessionView();
+    const setRestoreToInput = useSetAtom(restoreToInputAtom);
+    const { fork: forkImportedSession, state: forkImportedState } =
+      useForkImportedSession(currentSession ?? null);
+    const [pendingForkSubmit, setPendingForkSubmit] =
+      useState<SubmitOverrideInput | null>(null);
+    // Post-fork dispatch target: useUserIntentSubmit reads the session id
+    // through this ref so both the synthetic user event and the dispatch
+    // land in the FORKED session, not the (still-mounted) imported one.
+    const forkDispatchSessionIdRef = useRef<string | null>(null);
+    const submitIntoForkedSession = useUserIntentSubmit({
+      getSessionId: () => forkDispatchSessionIdRef.current,
+    });
+
+    const isImportedTeammateCopy = Boolean(currentSession?.importedFrom);
+
+    const restorePendingDraft = useCallback(
+      (pending: SubmitOverrideInput, targetSessionId: string) => {
+        setRestoreToInput({
+          sessionId: targetSessionId,
+          displayContent: pending.displayText,
+          imageDataUrls: pending.imageDataUrls,
+        });
+      },
+      [setRestoreToInput]
+    );
+
+    const handleMainComposerSubmitOverride = useCallback(
+      async (input: SubmitOverrideInput): Promise<boolean> => {
+        if (isImportedTeammateCopy) {
+          if (pendingForkSubmit) {
+            // A fork confirm is already in flight — never clobber the
+            // captured send. Hand the second input back to the composer as
+            // a draft on the imported session instead of dropping it.
+            restorePendingDraft(input, sessionId);
+            return true;
+          }
+          setPendingForkSubmit(input);
+          return true;
+        }
+        return handleGroupChatSubmitOverride(input);
+      },
+      [
+        handleGroupChatSubmitOverride,
+        isImportedTeammateCopy,
+        pendingForkSubmit,
+        restorePendingDraft,
+        sessionId,
+      ]
+    );
+
+    const handleForkConfirm = useCallback(async () => {
+      const pending = pendingForkSubmit;
+      if (!pending) return;
+      const outcome = await forkImportedSession();
+      setPendingForkSubmit(null);
+      if (!outcome.ok) {
+        restorePendingDraft(pending, sessionId);
+        Message.error(tNavigation(IMPORTED_FORK_ERROR_KEYS[outcome.errorKind]));
+        return;
+      }
+      forkDispatchSessionIdRef.current = outcome.localSessionId;
+      openSession(outcome.localSessionId, outcome.name, outcome.repoPath);
+      try {
+        await submitIntoForkedSession({
+          sessionId: outcome.localSessionId,
+          displayContent: pending.displayText,
+          agentContent: pending.agentContent,
+          imageDataUrls: pending.imageDataUrls,
+        });
+      } catch (error) {
+        logger.error("failed to send captured message into fork", error);
+        restorePendingDraft(pending, outcome.localSessionId);
+        Message.error(tNavigation("collaboration.forkImported.sendFailed"));
+      }
+    }, [
+      forkImportedSession,
+      openSession,
+      pendingForkSubmit,
+      restorePendingDraft,
+      sessionId,
+      submitIntoForkedSession,
+      tNavigation,
+    ]);
+
+    const handleForkCancel = useCallback(() => {
+      const pending = pendingForkSubmit;
+      setPendingForkSubmit(null);
+      if (pending) restorePendingDraft(pending, sessionId);
+    }, [pendingForkSubmit, restorePendingDraft, sessionId]);
+
     // Message queue — keep this aligned with InputArea.sessionId so queued
     // follow-ups written by the composer are visible on the same surface.
     // Promoted "now" messages stay VISIBLE with a "sending now…" state: the
@@ -790,72 +904,87 @@ const ChatView: React.FC<ChatViewProps> = memo(
             data-chat-pinned-header-portal-host
           />
           <div className="min-h-0 min-w-0 max-w-full flex-1 overflow-hidden">
-            <ChatHistoryOverrideContext.Provider
-              value={groupChatViewActive ? groupChatMergedEvents : undefined}
+            {/* Session comments (cloud-parity Phase F): resolves the cloud
+                comment target once per surface; null for every non-cloud
+                session, so the per-turn chrome stays inert. events=null
+                until the snapshot hydrates (presence unknown — an empty
+                pre-load set would bucket every thread as an orphan); turn
+                chrome hides in group-chat view (merged member-session
+                event ids can never anchor into this session). */}
+            <SessionCommentsProvider
+              session={currentSession ?? null}
+              events={snapshot ? chatEvents : null}
+              turnAnchorsVisible={!groupChatViewActive}
             >
-              <GroupChatProvider
-                enabled={groupChatViewActive}
-                coordinatorSessionId={sessionId}
-                orgMembers={agentOrgRunView?.members ?? []}
+              <ChatHistoryOverrideContext.Provider
+                value={groupChatViewActive ? groupChatMergedEvents : undefined}
               >
-                {groupChatViewActive && (
-                  <AgentOrgGroupChatLiveSessions
-                    enabled={groupChatViewActive}
-                    excludeSessionId={pipelineSessionId}
-                    members={agentOrgRunView?.members ?? []}
-                  />
-                )}
-                {groupChatViewActive &&
-                  groupChatAgents
-                    .filter(
-                      (agent) =>
-                        !agent.sessionId.startsWith("agent-org-member-pending:")
-                    )
-                    .map((agent) => (
-                      <AgentEventsTap
-                        key={agent.sessionId}
-                        sessionId={agent.sessionId}
-                        onEvents={handleGroupChatTapEvents}
-                      />
-                    ))}
-                <AgentMessageClampProvider value={agentMessageClampEligible}>
-                  <ChatHistory
-                    surfaceBgClass={surfaceBgClass}
-                    agentOrgCurrentMemberName={
-                      currentAgentOrgMember?.name ?? null
-                    }
-                    agentOrgCurrentMemberId={
-                      currentAgentOrgMember?.memberId ?? null
-                    }
-                    agentOrgMembers={agentOrgRunView?.members ?? []}
-                    mutationActionsDisabled={isReadOnlySurface}
-                    agentOrgOverviewPanel={
-                      agentOrgRunView || agentOrgRunViewError ? (
-                        <AgentOrgOverviewPanel
-                          view={agentOrgRunView}
-                          error={agentOrgRunViewError}
-                          currentSessionId={sessionId}
-                          onRefresh={refreshAgentOrgRunView}
+                <GroupChatProvider
+                  enabled={groupChatViewActive}
+                  coordinatorSessionId={sessionId}
+                  orgMembers={agentOrgRunView?.members ?? []}
+                >
+                  {groupChatViewActive && (
+                    <AgentOrgGroupChatLiveSessions
+                      enabled={groupChatViewActive}
+                      excludeSessionId={pipelineSessionId}
+                      members={agentOrgRunView?.members ?? []}
+                    />
+                  )}
+                  {groupChatViewActive &&
+                    groupChatAgents
+                      .filter(
+                        (agent) =>
+                          !agent.sessionId.startsWith(
+                            "agent-org-member-pending:"
+                          )
+                      )
+                      .map((agent) => (
+                        <AgentEventsTap
+                          key={agent.sessionId}
+                          sessionId={agent.sessionId}
+                          onEvents={handleGroupChatTapEvents}
                         />
-                      ) : null
-                    }
-                    onAgentOrgMemberSelect={handleAgentOrgMemberSessionJump}
-                    onAgentOrgRunViewRefresh={refreshAgentOrgRunView}
-                    onScrollNavChange={handleScrollNavChange}
-                    followAgentNav={followAgentNav}
-                    browserAddToConversationNav={browserAddToConversationNav}
-                    onRegisterSearchOpen={onRegisterSearchOpen}
-                    displayMode={displayMode}
-                    turnPaginationEnabled={turnPaginationEnabled}
-                    pinnedHeaderPortalHost={pinnedHeaderHost}
-                    bottomInset={historyBottomInset}
-                    groupChatViewAvailable={groupChatViewAvailable}
-                    groupChatViewActive={groupChatViewActive}
-                    onGroupChatViewToggle={handleGroupChatViewToggle}
-                  />
-                </AgentMessageClampProvider>
-              </GroupChatProvider>
-            </ChatHistoryOverrideContext.Provider>
+                      ))}
+                  <AgentMessageClampProvider value={agentMessageClampEligible}>
+                    <ChatHistory
+                      surfaceBgClass={surfaceBgClass}
+                      agentOrgCurrentMemberName={
+                        currentAgentOrgMember?.name ?? null
+                      }
+                      agentOrgCurrentMemberId={
+                        currentAgentOrgMember?.memberId ?? null
+                      }
+                      agentOrgMembers={agentOrgRunView?.members ?? []}
+                      mutationActionsDisabled={isReadOnlySurface}
+                      agentOrgOverviewPanel={
+                        agentOrgRunView || agentOrgRunViewError ? (
+                          <AgentOrgOverviewPanel
+                            view={agentOrgRunView}
+                            error={agentOrgRunViewError}
+                            currentSessionId={sessionId}
+                            onRefresh={refreshAgentOrgRunView}
+                          />
+                        ) : null
+                      }
+                      onAgentOrgMemberSelect={handleAgentOrgMemberSessionJump}
+                      onAgentOrgRunViewRefresh={refreshAgentOrgRunView}
+                      onScrollNavChange={handleScrollNavChange}
+                      followAgentNav={followAgentNav}
+                      browserAddToConversationNav={browserAddToConversationNav}
+                      onRegisterSearchOpen={onRegisterSearchOpen}
+                      displayMode={displayMode}
+                      turnPaginationEnabled={turnPaginationEnabled}
+                      pinnedHeaderPortalHost={pinnedHeaderHost}
+                      bottomInset={historyBottomInset}
+                      groupChatViewAvailable={groupChatViewAvailable}
+                      groupChatViewActive={groupChatViewActive}
+                      onGroupChatViewToggle={handleGroupChatViewToggle}
+                    />
+                  </AgentMessageClampProvider>
+                </GroupChatProvider>
+              </ChatHistoryOverrideContext.Provider>
+            </SessionCommentsProvider>
           </div>
           {showExternalHistoryForkComposer && (
             <div
@@ -932,12 +1061,23 @@ const ChatView: React.FC<ChatViewProps> = memo(
               }
               streamRetry={streamRetry}
               groupChatPausedBottomContent={groupChatPausedBottomContent}
-              onSubmitOverride={handleGroupChatSubmitOverride}
+              onSubmitOverride={handleMainComposerSubmitOverride}
               customMentionOptions={groupChatMentionOptions}
               queueEditProps={queueEditProps}
               disableStopWhenEmpty={groupChatViewActive}
             />
           )}
+          <ForkConfirmDialog
+            visible={pendingForkSubmit !== null}
+            ownerDisplayName={
+              currentSession?.importedFrom?.ownerDisplayName ??
+              currentSession?.importedFrom?.ownerMemberId ??
+              ""
+            }
+            confirming={forkImportedState === "forking"}
+            onConfirm={() => void handleForkConfirm()}
+            onCancel={handleForkCancel}
+          />
         </div>
       </ChatSessionContext.Provider>
     );

@@ -66,6 +66,12 @@ interface UseWorkstationSidebarHandlersParams {
   tCommon: (key: string, defaultValue?: string) => string;
   onOpenChatPanelTab: (tabId: string) => void;
   onCloseChatPanelTab: (tabId: string) => Promise<void>;
+  /**
+   * Cloud-org remote session rows (`cloudremote-<orgId>|<rowId>` ids, built
+   * by cloudSessionsSection). Consulted BEFORE the sessionMap fallback —
+   * these rows have no local Session yet. Returns true when handled.
+   */
+  onCloudRemoteItemClick?: (item: NavigationMenuItem) => boolean;
 }
 
 interface UseWorkstationSidebarHandlersResult {
@@ -90,6 +96,7 @@ export function useWorkstationSidebarHandlers({
   tCommon,
   onOpenChatPanelTab,
   onCloseChatPanelTab,
+  onCloudRemoteItemClick,
 }: UseWorkstationSidebarHandlersParams): UseWorkstationSidebarHandlersResult {
   const navigateChatPanel = useSetAtom(chatPanelNavigateAtom);
   const setBenchmarkAgentBatchStatus = useSetAtom(
@@ -211,6 +218,10 @@ export function useWorkstationSidebarHandlers({
         return;
       }
 
+      // Teammate rows in the cloud "Team sessions" section import remotely —
+      // resolve them before the local sessionMap fallback.
+      if (onCloudRemoteItemClick?.(item)) return;
+
       const originalSession = sessionMap.get(item.id);
       if (!originalSession) return;
 
@@ -252,6 +263,7 @@ export function useWorkstationSidebarHandlers({
       goToNewSession,
       navigateChatPanel,
       navigateTo,
+      onCloudRemoteItemClick,
       onOpenChatPanelTab,
       promoteActiveSessionCreatorDraft,
       selectedMenuItemId,
