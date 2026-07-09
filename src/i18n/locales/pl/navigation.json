@@ -588,7 +588,14 @@
       "label": "Domyślny poziom synchronizacji",
       "help": "Dotyczy sesji tego urządzenia dopasowanych zakresem repozytorium i bez własnego ustawienia. „Wyłączone” — sesje pozostają lokalne, dopóki nie włączysz udostępniania."
     },
+    "sharingFloor": {
+      "label": "Minimalny poziom udostępniania",
+      "help": "Określa minimum, jakie członek może udostępnić dla sesji w repozytoriach tej organizacji. Członkowie nie mogą ustawić niżej. „Brak minimum” zachowuje obecne zachowanie.",
+      "optionNone": "Brak minimum",
+      "memberNote": "Administrator organizacji wymaga udostępniania co najmniej {{mode}}, więc nie możesz ustawić sesji poniżej tego poziomu."
+    },
     "syncLevel": {
+      "floorNote": "Administrator organizacji wymaga udostępniania co najmniej {{mode}}.",
       "menuItem": "Poziom synchronizacji w chmurze…",
       "title": "Poziom synchronizacji w chmurze",
       "hint": "Wybierz, co ta sesja udostępnia każdej organizacji w chmurze — nic, same metadane lub pełną powtórkę — oraz kto może ją widzieć.",

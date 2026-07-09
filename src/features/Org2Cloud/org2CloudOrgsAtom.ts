@@ -17,9 +17,16 @@ import { atom, useAtom, useSetAtom } from "jotai";
 import { useCallback, useEffect, useRef } from "react";
 
 import { createLogger } from "@src/hooks/logger";
+import { COLLAB_SESSION_ACCESS_MODE } from "@src/store/collaboration/types";
+import type { CollabSessionAccessMode } from "@src/store/collaboration/types";
 
+import { org2CloudSharingFloorAtom } from "./org2CloudAccessSettings";
 import { commitRefreshedAuth, org2CloudAuthAtom } from "./org2CloudAuthAtom";
-import { ensureFreshSession, listMyOrgs } from "./org2CloudClient";
+import {
+  ensureFreshSession,
+  getEntitlementState,
+  listMyOrgs,
+} from "./org2CloudClient";
 
 const log = createLogger("Org2CloudOrgs");
 
@@ -68,6 +75,7 @@ export function useOrg2CloudOrgs(): void {
   const [auth, setAuth] = useAtom(org2CloudAuthAtom);
   const setOrgs = useSetAtom(org2CloudOrgsAtom);
   const setLoaded = useSetAtom(org2CloudOrgsLoadedAtom);
+  const setFloorByOrg = useSetAtom(org2CloudSharingFloorAtom);
   const authRef = useRef(auth);
   useEffect(() => {
     authRef.current = auth;
@@ -121,13 +129,41 @@ export function useOrg2CloudOrgs(): void {
       }
       setOrgs(orgs);
       setLoaded(true);
+      // Best-effort: hydrate the admin sharing-FLOOR mirror (0002) for each
+      // org so the per-session sync dialog — opened straight from the session
+      // context menu, without ever visiting the org panel — can gate its
+      // options against the floor. Non-blocking; per-org failures (null) just
+      // leave that org's persisted mirror untouched (server still enforces).
+      void (async () => {
+        const entries = await Promise.all(
+          orgs.map(async (o) => {
+            const ent = await getEntitlementState(fresh.accessToken, o.orgId);
+            return ent
+              ? ([
+                  o.orgId,
+                  ent.orgSharingFloor ?? COLLAB_SESSION_ACCESS_MODE.OFF,
+                ] as const)
+              : null;
+          })
+        );
+        if (cancelled) return;
+        const known = entries.filter(
+          (e): e is readonly [string, CollabSessionAccessMode] => e !== null
+        );
+        if (known.length === 0) return;
+        setFloorByOrg((prev) => {
+          const next = { ...prev };
+          for (const [orgId, floor] of known) next[orgId] = floor;
+          return next;
+        });
+      })();
     };
     void runAttempt(0);
     return () => {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [userId, setAuth, setOrgs, setLoaded]);
+  }, [userId, setAuth, setOrgs, setLoaded, setFloorByOrg]);
 }
 
 /**

@@ -2,8 +2,9 @@
  * Per-surface open/close state + eligibility gate for CloudSyncLevelDialog,
  * mirroring useMoveToOrgDialog (the two share the same eligibility rule:
  * signed into ORG2 Cloud, ≥1 cloud org, and the session is the owner's own
- * pushable session — imported copies / external history have no cloud sync
- * level to set).
+ * pushable session — only imported teammate copies (pulled from the cloud,
+ * `importedFrom` set) are excluded; the user's OWN external history (imported
+ * Claude Code / Cursor / … sessions) IS shareable and has a sync level).
  */
 import { atom, useAtom, useAtomValue } from "jotai";
 import { useCallback } from "react";

@@ -590,7 +590,14 @@
       "label": "Standard-Sync-Stufe",
       "help": "Gilt für Sessions dieses Geräts, die über den Repo-Scope zugeordnet sind und keine eigene Einstellung haben. Mit „Aus“ bleiben Sessions lokal, bis du dich aktiv dafür entscheidest."
     },
+    "sharingFloor": {
+      "label": "Minimale Freigabestufe",
+      "help": "Legt fest, wie viel ein Mitglied für Sitzungen in den Repos dieser Organisation mindestens teilen muss. Mitglieder können nicht darunter gehen. „Kein Minimum“ behält das aktuelle Verhalten bei.",
+      "optionNone": "Kein Minimum",
+      "memberNote": "Der Administrator deiner Organisation verlangt mindestens {{mode}}, daher kannst du Sitzungen nicht darunter einstellen."
+    },
     "syncLevel": {
+      "floorNote": "Der Administrator deiner Organisation verlangt mindestens {{mode}}.",
       "menuItem": "Cloud-Sync-Stufe…",
       "title": "Cloud-Sync-Stufe",
       "hint": "Lege je Cloud-Organisation fest, was diese Session teilt — nichts, nur Metadaten oder das vollständige Replay — und wer sie sehen kann.",

@@ -14,6 +14,8 @@
 import { z } from "zod/v4";
 
 import { createLogger } from "@src/hooks/logger";
+import { COLLAB_SESSION_ACCESS_MODE } from "@src/store/collaboration/types";
+import type { CollabSessionAccessMode } from "@src/store/collaboration/types";
 
 import { ORG2_CLOUD_POSTGREST_SCHEMA, getCloudEndpoint } from "./config";
 import type { Org2CloudAuthState, Org2CloudProfile } from "./org2CloudAuthAtom";
@@ -153,6 +155,17 @@ const EntitlementStateWireSchema = z.object({
   replayRetentionDays: z.number().nullish(),
   maxOrgMembers: z.number().nullish(),
   sessionSyncEnabled: z.boolean().nullish(),
+  // Admin-set org sharing FLOOR (0002): the minimum access mode a member may
+  // share a session at. Absent on pre-0002 backends ⇒ treat as 'off' (no
+  // floor). An unrecognized value is dropped by the enum, degrading to 'off'.
+  orgSharingFloor: z
+    .enum([
+      COLLAB_SESSION_ACCESS_MODE.OFF,
+      COLLAB_SESSION_ACCESS_MODE.METADATA_ONLY,
+      COLLAB_SESSION_ACCESS_MODE.FULL_REPLAY,
+    ])
+    .nullish()
+    .catch(undefined),
 });
 
 export interface CloudEntitlementState {
@@ -161,6 +174,8 @@ export interface CloudEntitlementState {
   replayRetentionDays?: number;
   maxOrgMembers?: number;
   sessionSyncEnabled?: boolean;
+  /** Org sharing floor; `undefined` (absent on the wire) ⇒ 'off' / no floor. */
+  orgSharingFloor?: CollabSessionAccessMode;
 }
 
 /**
@@ -234,6 +249,7 @@ export async function getEntitlementState(
     replayRetentionDays: replayRetentionDays ?? undefined,
     maxOrgMembers: maxOrgMembers ?? undefined,
     sessionSyncEnabled: parsed.data.sessionSyncEnabled ?? undefined,
+    orgSharingFloor: parsed.data.orgSharingFloor ?? undefined,
   };
 }
 

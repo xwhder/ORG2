@@ -82,6 +82,71 @@ export const org2CloudAccessSettingsAtom =
   );
 org2CloudAccessSettingsAtom.debugLabel = "org2CloudAccessSettingsAtom";
 
+// ============================================================================
+// Org sharing FLOOR (admin policy mirror, 0002)
+// ============================================================================
+
+const CloudSharingFloorByOrgSchema = z.record(
+  z.string(),
+  CloudAccessModeSchema
+);
+
+export type CloudSharingFloorByOrg = z.output<
+  typeof CloudSharingFloorByOrgSchema
+>;
+
+/**
+ * Cloud orgId → admin-set sharing FLOOR (the minimum access mode a member may
+ * share at). A LOCAL MIRROR of the server truth, hydrated from
+ * `get_entitlement_state` (`orgSharingFloor`) whenever the org panel / sync
+ * dialog reads entitlement; an absent org ⇒ 'off' (no floor). The push engine
+ * re-reads this every pass so a raised floor takes effect next pass without a
+ * restart, and the dialog/panel hide sub-floor options. The SERVER
+ * independently enforces the floor at `cloud_upsert_session_metadata` — this
+ * mirror only drives client UX and avoids emitting a push the server would
+ * lift anyway, so a stale/absent mirror is safe (server is authoritative).
+ */
+export const org2CloudSharingFloorAtom =
+  atomWithStorage<CloudSharingFloorByOrg>(
+    "orgii:org2-cloud-v1:sharingFloor",
+    {},
+    createZodJsonStorage(CloudSharingFloorByOrgSchema),
+    { getOnInit: true }
+  );
+org2CloudSharingFloorAtom.debugLabel = "org2CloudSharingFloorAtom";
+
+/** The org's floor, defaulting to OFF (no floor) for an unknown org. */
+export function getOrgSharingFloor(
+  byOrg: CloudSharingFloorByOrg,
+  orgId: string
+): CollabSessionAccessMode {
+  return byOrg[orgId] ?? COLLAB_SESSION_ACCESS_MODE.OFF;
+}
+
+/** off < metadata_only < full_replay — the sharing-level ladder rank. */
+const ACCESS_MODE_RANK: Record<CollabSessionAccessMode, number> = {
+  [COLLAB_SESSION_ACCESS_MODE.OFF]: 0,
+  [COLLAB_SESSION_ACCESS_MODE.METADATA_ONLY]: 1,
+  [COLLAB_SESSION_ACCESS_MODE.FULL_REPLAY]: 2,
+};
+
+/** True when `mode` sits at or above `floor` on the sharing ladder. */
+export function isAccessModeAtLeast(
+  mode: CollabSessionAccessMode,
+  floor: CollabSessionAccessMode
+): boolean {
+  return ACCESS_MODE_RANK[mode] >= ACCESS_MODE_RANK[floor];
+}
+
+/** Raise `mode` up to `floor` (no-op when already at/above it, or no floor). */
+export function floorAccessMode(
+  mode: CollabSessionAccessMode,
+  floor: CollabSessionAccessMode | undefined
+): CollabSessionAccessMode {
+  if (!floor) return mode;
+  return ACCESS_MODE_RANK[mode] >= ACCESS_MODE_RANK[floor] ? mode : floor;
+}
+
 /** The §13.4 privacy-first default: nothing uploads until opted in. */
 export function createDefaultCloudOrgAccessSettings(): CloudOrgAccessSettings {
   return {
@@ -134,13 +199,24 @@ export interface CloudPushAccess {
  *   default, but it also must not leak replay events the ladder never
  *   granted;
  * - otherwise the effective mode + persisted visibility go on the wire.
+ *
+ * ORG SHARING FLOOR (admin policy, 0002): the member's effective mode is
+ * FIRST raised to at least `floor` (`floorAccessMode`). So a floor of
+ * 'metadata_only' turns an effective-off candidate into a metadata_only push
+ * (the member can no longer go dark on the org's repos), and a floor of
+ * 'full_replay' lifts a metadata_only session to full replay. A floor of
+ * 'off' / undefined is a no-op. The server backstops this at push time.
  */
 export function resolveCloudPushAccess(
   settings: CloudOrgAccessSettings | undefined,
   sessionId: string,
-  tagged: boolean
+  tagged: boolean,
+  floor?: CollabSessionAccessMode
 ): CloudPushAccess | null {
-  const mode = getEffectiveCloudAccessMode(settings, sessionId);
+  const mode = floorAccessMode(
+    getEffectiveCloudAccessMode(settings, sessionId),
+    floor
+  );
   const visibility = getCloudSessionVisibility(settings, sessionId);
   if (mode === COLLAB_SESSION_ACCESS_MODE.OFF) {
     if (!tagged) return null;

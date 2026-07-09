@@ -588,7 +588,14 @@
       "label": "Mức đồng bộ mặc định",
       "help": "Áp dụng cho các phiên trên thiết bị này khớp phạm vi repo và chưa có cài đặt riêng. Chọn “Tắt” thì phiên chỉ nằm ở máy cho đến khi bạn bật chia sẻ."
     },
+    "sharingFloor": {
+      "label": "Mức chia sẻ tối thiểu",
+      "help": "Đặt mức tối thiểu mà thành viên có thể chia sẻ cho các phiên trong kho lưu trữ của tổ chức này. Thành viên không thể đặt thấp hơn. \"Không giới hạn\" giữ nguyên hành vi hiện tại.",
+      "optionNone": "Không giới hạn",
+      "memberNote": "Quản trị viên tổ chức yêu cầu chia sẻ ít nhất {{mode}}, nên bạn không thể đặt phiên thấp hơn mức đó."
+    },
     "syncLevel": {
+      "floorNote": "Quản trị viên tổ chức yêu cầu chia sẻ ít nhất {{mode}}.",
       "menuItem": "Mức đồng bộ đám mây…",
       "title": "Mức đồng bộ đám mây",
       "hint": "Chọn phiên này chia sẻ gì với từng tổ chức đám mây — không chia sẻ, chỉ siêu dữ liệu hay phát lại đầy đủ — và ai được xem.",

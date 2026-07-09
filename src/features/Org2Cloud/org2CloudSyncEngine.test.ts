@@ -389,7 +389,6 @@ describe("Org2CloudSyncEngine", () => {
         session_id: "session-imported",
         importedFrom: { orgId: "x" } as never,
       },
-      { ...SESSION, session_id: "session-hist", category: "external_history" },
     ]);
     await engine.runSyncPass();
 
@@ -598,19 +597,15 @@ describe("Org2CloudSyncEngine", () => {
     expect(client.upsertSessionMetadata).toHaveBeenCalledTimes(1);
   });
 
-  it("never pushes a tagged imported/external-history session (echo-loop guard)", async () => {
+  it("never pushes a tagged IMPORTED teammate copy (echo-loop guard)", async () => {
+    // Only imported-from-cloud copies are echo-guarded now; the user's OWN
+    // external history is shareable (covered separately below).
     store.set(org2CloudRepoScopesAtom, {});
     store.set(sessionsAtom, [
       { ...SESSION, session_id: "session-imp", importedFrom: {} as never },
-      {
-        ...SESSION,
-        session_id: "session-hist",
-        category: "external_history",
-      },
     ]);
     store.set(sessionOrgTagsAtom, {
       "session-imp": [cloudOrgToken("corg-1")],
-      "session-hist": [cloudOrgToken("corg-1")],
     });
     await engine.runSyncPass();
     expect(client.upsertSessionMetadata).not.toHaveBeenCalled();
@@ -1427,16 +1422,26 @@ describe("buildCloudSessionMetadata", () => {
 });
 
 describe("isCloudPushCandidate", () => {
-  it("rejects imported and external-history sessions", () => {
+  it("excludes only imported teammate copies; the user's own external history is shareable", () => {
     expect(isCloudPushCandidate(SESSION)).toBe(true);
+    // Imported teammate copy (pulled from the cloud) — excluded (echo-loop).
     expect(
       isCloudPushCandidate({
         ...SESSION,
         importedFrom: { orgId: "x" } as never,
       })
     ).toBe(false);
+    // The user's OWN external history (no importedFrom) is now shareable.
     expect(
       isCloudPushCandidate({ ...SESSION, category: "external_history" })
+    ).toBe(true);
+    // External history that is ALSO an imported copy stays excluded.
+    expect(
+      isCloudPushCandidate({
+        ...SESSION,
+        category: "external_history",
+        importedFrom: { orgId: "x" } as never,
+      })
     ).toBe(false);
   });
 });

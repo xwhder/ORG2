@@ -14,9 +14,11 @@
  * them (parseCloudOrgSelectorValue returns null), so old persisted
  * localStorage state keeps parsing without a migration.
  *
- * SAFETY: tagging never overrides the engines' echo-loop guards
- * (external_history / importedFrom sessions are never pushed) — those checks
- * run before the tag is ever consulted.
+ * SAFETY: tagging never overrides the engine's echo-loop guard — an imported
+ * teammate copy (`importedFrom`, pulled from the cloud) is never pushed, that
+ * check running before the tag is ever consulted. The user's own external
+ * history IS taggable and shareable (its full transcript is loaded from the
+ * source adapter at push time).
  */
 import { atomWithStorage } from "jotai/utils";
 

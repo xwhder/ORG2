@@ -590,7 +590,14 @@
       "label": "Nível de sincronização padrão",
       "help": "Aplica-se às sessões deste dispositivo correspondentes a um escopo de repositório e sem ajuste próprio. Em “Desligado”, as sessões ficam locais até você ativar."
     },
+    "sharingFloor": {
+      "label": "Nível mínimo de compartilhamento",
+      "help": "Define o mínimo que um membro pode compartilhar nas sessões dos repositórios desta organização. Os membros não podem definir abaixo disso. \"Sem mínimo\" mantém o comportamento atual.",
+      "optionNone": "Sem mínimo",
+      "memberNote": "O administrador da sua organização exige compartilhar pelo menos {{mode}}, então você não pode definir sessões abaixo disso."
+    },
     "syncLevel": {
+      "floorNote": "O administrador da sua organização exige compartilhar pelo menos {{mode}}.",
       "menuItem": "Nível de sincronização na nuvem…",
       "title": "Nível de sincronização na nuvem",
       "hint": "Escolha o que esta sessão compartilha com cada organização na nuvem — nada, apenas metadados ou o replay completo — e quem pode vê-la.",

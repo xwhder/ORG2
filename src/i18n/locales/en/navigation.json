@@ -610,7 +610,14 @@
       "label": "Default sync level",
       "help": "Applies to this device's sessions matched by repo scope, unless a session has its own override. Off keeps sessions local until you opt in."
     },
+    "sharingFloor": {
+      "label": "Minimum sharing level",
+      "help": "Set the least a member may share for sessions in this org's repos. Members can't set sessions below it. \"No minimum\" keeps the current behavior.",
+      "optionNone": "No minimum",
+      "memberNote": "Your org admin requires sharing at least {{mode}}, so you can't set sessions below that."
+    },
     "syncLevel": {
+      "floorNote": "Your org admin requires sharing at least {{mode}}.",
       "menuItem": "Cloud sync level…",
       "title": "Cloud sync level",
       "hint": "Choose what this session shares to each cloud org — nothing, metadata only, or full replay — and who can see it.",

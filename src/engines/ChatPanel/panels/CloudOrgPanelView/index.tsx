@@ -33,8 +33,12 @@ import { useTranslation } from "react-i18next";
 import Button from "@src/components/Button";
 import Select from "@src/components/Select";
 import {
+  floorAccessMode,
   getCloudOrgAccessSettings,
+  getOrgSharingFloor,
+  isAccessModeAtLeast,
   org2CloudAccessSettingsAtom,
+  org2CloudSharingFloorAtom,
   withCloudOrgDefaultMode,
 } from "@src/features/Org2Cloud/org2CloudAccessSettings";
 import {
@@ -59,6 +63,7 @@ import {
   getOrgRepoScopes,
   isOrg2SyncErrorCode,
   setOrgRepoScopes,
+  setOrgSharingFloor,
 } from "@src/features/Org2Cloud/org2CloudSyncClient";
 import { org2CloudSyncEngine } from "@src/features/Org2Cloud/org2CloudSyncEngine";
 import { useOpenCloudBilling } from "@src/features/Org2Cloud/useOpenCloudBilling";
@@ -110,6 +115,11 @@ export const CloudOrgPanelView: React.FC<CloudOrgPanelViewProps> = ({
   // sessions. Local persisted setting — per-session overrides are edited
   // from each session's context menu (CloudSyncLevelDialog).
   const [accessByOrg, setAccessByOrg] = useAtom(org2CloudAccessSettingsAtom);
+  // Admin sharing floor (org policy). The atom mirrors the server truth
+  // (hydrated from get_entitlement_state below); admins mutate it via the RPC.
+  const [floorByOrg, setFloorByOrg] = useAtom(org2CloudSharingFloorAtom);
+  const [savingFloor, setSavingFloor] = useState(false);
+  const [floorError, setFloorError] = useState<string | null>(null);
   const [scopeState, setScopeState] = useState<CloudOrgScopeState | null>(null);
   const [savingScopes, setSavingScopes] = useState(false);
   const [scopesSaved, setScopesSaved] = useState(false);
@@ -202,6 +212,16 @@ export const CloudOrgPanelView: React.FC<CloudOrgPanelViewProps> = ({
         ]);
       if (cancelled) return;
       setEntitlement(entitlementResult);
+      // Hydrate the local sharing-floor mirror from server truth (only when
+      // the fetch succeeded — a null result must not clobber the last-known
+      // floor the push engine relies on).
+      if (entitlementResult) {
+        const nextFloor =
+          entitlementResult.orgSharingFloor ?? COLLAB_SESSION_ACCESS_MODE.OFF;
+        setFloorByOrg((prev) =>
+          prev[orgId] === nextFloor ? prev : { ...prev, [orgId]: nextFloor }
+        );
+      }
       setMembers(membersResult);
       if (scopeStateResult) {
         // Server truth replaces the local mirror (cross-device hydration)
@@ -230,7 +250,7 @@ export const CloudOrgPanelView: React.FC<CloudOrgPanelViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [orgId, signedIn, setAuth, setRepoScopesByOrg]);
+  }, [orgId, signedIn, setAuth, setRepoScopesByOrg, setFloorByOrg]);
 
   // Re-read quota/cooling after a save attempt — a save changes occupancy
   // (success) or reveals a cooling slot (ORG2_SCOPE_COOLDOWN).
@@ -288,34 +308,40 @@ export const CloudOrgPanelView: React.FC<CloudOrgPanelViewProps> = ({
     }
   };
 
+  // Admin sharing FLOOR for this org (0002 policy). Members can't set a
+  // per-device default (or per-session override) below it.
+  const orgFloor = getOrgSharingFloor(floorByOrg, orgId);
+
   // Default sync level (access ladder §13.4). Options reuse the shared
   // ladder labels; the value writes straight to the persisted settings atom
   // and a sync pass is kicked so upgrades take effect promptly (downgrades
   // simply stop future pushes — already-pushed rows keep their last level
-  // until untagged/deleted).
+  // until untagged/deleted). Modes below the org floor are dropped — the
+  // engine floors them anyway, so offering them would only mislead.
   const defaultAccessMode = getCloudOrgAccessSettings(
     accessByOrg,
     orgId
   ).defaultMode;
   const accessModeOptions = useMemo(
-    () => [
-      {
-        value: COLLAB_SESSION_ACCESS_MODE.OFF,
-        label: t("cloud.syncLevel.modeOff"),
-        dataTestId: "cloud-org-default-access-off",
-      },
-      {
-        value: COLLAB_SESSION_ACCESS_MODE.METADATA_ONLY,
-        label: t("cloud.syncLevel.modeMetadata"),
-        dataTestId: "cloud-org-default-access-metadata",
-      },
-      {
-        value: COLLAB_SESSION_ACCESS_MODE.FULL_REPLAY,
-        label: t("cloud.syncLevel.modeFullReplay"),
-        dataTestId: "cloud-org-default-access-full",
-      },
-    ],
-    [t]
+    () =>
+      [
+        {
+          value: COLLAB_SESSION_ACCESS_MODE.OFF,
+          label: t("cloud.syncLevel.modeOff"),
+          dataTestId: "cloud-org-default-access-off",
+        },
+        {
+          value: COLLAB_SESSION_ACCESS_MODE.METADATA_ONLY,
+          label: t("cloud.syncLevel.modeMetadata"),
+          dataTestId: "cloud-org-default-access-metadata",
+        },
+        {
+          value: COLLAB_SESSION_ACCESS_MODE.FULL_REPLAY,
+          label: t("cloud.syncLevel.modeFullReplay"),
+          dataTestId: "cloud-org-default-access-full",
+        },
+      ].filter((option) => isAccessModeAtLeast(option.value, orgFloor)),
+    [t, orgFloor]
   );
   const handleDefaultAccessChange = useCallback(
     (value: string | number | (string | number)[]) => {
@@ -330,6 +356,56 @@ export const CloudOrgPanelView: React.FC<CloudOrgPanelViewProps> = ({
     },
     [orgId, setAccessByOrg]
   );
+
+  // Admin-only: options for the org sharing FLOOR select. 'off' means "no
+  // minimum" (members choose freely, today's behaviour).
+  const floorOptions = useMemo(
+    () => [
+      {
+        value: COLLAB_SESSION_ACCESS_MODE.OFF,
+        label: t("cloud.sharingFloor.optionNone"),
+        dataTestId: "cloud-org-sharing-floor-off",
+      },
+      {
+        value: COLLAB_SESSION_ACCESS_MODE.METADATA_ONLY,
+        label: t("cloud.syncLevel.modeMetadata"),
+        dataTestId: "cloud-org-sharing-floor-metadata",
+      },
+      {
+        value: COLLAB_SESSION_ACCESS_MODE.FULL_REPLAY,
+        label: t("cloud.syncLevel.modeFullReplay"),
+        dataTestId: "cloud-org-sharing-floor-full",
+      },
+    ],
+    [t]
+  );
+  // Admin sets the org floor: optimistic mirror write, RPC, then revert +
+  // surface the error on failure (e.g. ORG2_ADMIN_REQUIRED if they just lost
+  // admin). A sync pass applies the new floor to this device's pushes at once.
+  const handleFloorChange = async (
+    value: string | number | (string | number)[]
+  ): Promise<void> => {
+    const next = value as CollabSessionAccessMode;
+    const previous = orgFloor;
+    if (next === previous) return;
+    const current = authRef.current;
+    if (!current) return;
+    setFloorError(null);
+    setSavingFloor(true);
+    setFloorByOrg((prev) => ({ ...prev, [orgId]: next }));
+    try {
+      const fresh = await ensureFreshSession(current);
+      if (!fresh) throw new Error(t("cloud.orgPanel.loadError"));
+      commitRefreshedAuth(setAuth, current, fresh);
+      await setOrgSharingFloor(fresh.accessToken, orgId, next);
+      void org2CloudSyncEngine.runSyncPass();
+    } catch (error) {
+      setFloorByOrg((prev) => ({ ...prev, [orgId]: previous }));
+      setFloorError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSavingFloor(false);
+    }
+  };
 
   // Cooling slots render greyed and non-removable in both the admin editor
   // and the read-only list — the slot is occupied server-side either way.
@@ -434,6 +510,61 @@ export const CloudOrgPanelView: React.FC<CloudOrgPanelViewProps> = ({
               </SectionRow>
             </SectionContainer>
 
+            {/* Org sharing FLOOR (0002 policy). Admins set the minimum level
+                every member must share at; members see it read-only. Sits
+                above the per-device default because it CONSTRAINS that
+                default. */}
+            {isAdmin ? (
+              <SectionContainer>
+                <SectionRow
+                  label={t("cloud.sharingFloor.label")}
+                  layout="vertical"
+                >
+                  <div
+                    className="flex flex-col gap-2"
+                    data-testid="cloud-org-sharing-floor"
+                  >
+                    <p className="m-0 text-[12px] text-text-3">
+                      {t("cloud.sharingFloor.help")}
+                    </p>
+                    <Select
+                      value={orgFloor}
+                      options={floorOptions}
+                      onChange={(value) => void handleFloorChange(value)}
+                      size="small"
+                      className="max-w-[240px]"
+                      disabled={savingFloor}
+                      dataTestId="cloud-org-sharing-floor-select"
+                    />
+                    {floorError ? (
+                      <span className="text-[12px] text-danger-6">
+                        {floorError}
+                      </span>
+                    ) : null}
+                  </div>
+                </SectionRow>
+              </SectionContainer>
+            ) : orgFloor !== COLLAB_SESSION_ACCESS_MODE.OFF ? (
+              <SectionContainer>
+                <SectionRow
+                  label={t("cloud.sharingFloor.label")}
+                  layout="vertical"
+                >
+                  <p
+                    className="m-0 text-[12px] text-warning-6"
+                    data-testid="cloud-org-sharing-floor-member-note"
+                  >
+                    {t("cloud.sharingFloor.memberNote", {
+                      mode:
+                        orgFloor === COLLAB_SESSION_ACCESS_MODE.FULL_REPLAY
+                          ? t("cloud.syncLevel.modeFullReplay")
+                          : t("cloud.syncLevel.modeMetadata"),
+                    })}
+                  </p>
+                </SectionRow>
+              </SectionContainer>
+            ) : null}
+
             {/* Default per-session sync level for THIS device's sessions in
                 this org (access ladder §13.4). Sits with the sync plumbing:
                 repo scopes pick candidates, this default gates uploads. */}
@@ -450,7 +581,7 @@ export const CloudOrgPanelView: React.FC<CloudOrgPanelViewProps> = ({
                     {t("cloud.defaultAccess.help")}
                   </p>
                   <Select
-                    value={defaultAccessMode}
+                    value={floorAccessMode(defaultAccessMode, orgFloor)}
                     options={accessModeOptions}
                     onChange={handleDefaultAccessChange}
                     size="small"

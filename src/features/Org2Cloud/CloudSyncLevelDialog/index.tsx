@@ -31,8 +31,12 @@ import type {
 import type { Session } from "@src/store/session/sessionAtom/types";
 
 import {
+  floorAccessMode,
   getCloudOrgAccessSettings,
+  getOrgSharingFloor,
+  isAccessModeAtLeast,
   org2CloudAccessSettingsAtom,
+  org2CloudSharingFloorAtom,
   withCloudSessionMode,
   withCloudSessionVisibility,
 } from "../org2CloudAccessSettings";
@@ -41,6 +45,12 @@ import { org2CloudSyncEngine } from "../org2CloudSyncEngine";
 
 /** Sentinel select value for "no per-session override" (org default). */
 const USE_ORG_DEFAULT = "__org_default__";
+/** Ladder order for building the (floor-filtered) per-session mode options. */
+const ACCESS_MODE_LADDER = [
+  COLLAB_SESSION_ACCESS_MODE.OFF,
+  COLLAB_SESSION_ACCESS_MODE.METADATA_ONLY,
+  COLLAB_SESSION_ACCESS_MODE.FULL_REPLAY,
+] as const;
 /** Above the modal wrapper (9999) so the panel is not swallowed by the mask. */
 const MODAL_SELECT_Z_INDEX = 10_000;
 
@@ -57,6 +67,7 @@ const CloudSyncLevelDialog: React.FC<CloudSyncLevelDialogProps> = ({
   const { t } = useTranslation("navigation");
   const cloudOrgs = useAtomValue(org2CloudOrgsAtom);
   const [accessByOrg, setAccessByOrg] = useAtom(org2CloudAccessSettingsAtom);
+  const floorByOrg = useAtomValue(org2CloudSharingFloorAtom);
   const tags = useAtomValue(sessionOrgTagsAtom);
 
   const modeLabels = useMemo(
@@ -155,26 +166,32 @@ const CloudSyncLevelDialog: React.FC<CloudSyncLevelDialogProps> = ({
                   session.session_id,
                   org.orgId
                 );
+                // Admin sharing FLOOR (0002): drop every mode below the floor
+                // from the picker so a member can't author a sub-floor value
+                // (the engine + server floor it anyway). The org-default
+                // sentinel's label reflects the FLOORED default.
+                const floor = getOrgSharingFloor(floorByOrg, org.orgId);
                 const modeOptions = [
                   {
                     value: USE_ORG_DEFAULT,
                     label: t("cloud.syncLevel.orgDefaultOption", {
-                      mode: modeLabels[settings.defaultMode],
+                      mode: modeLabels[
+                        floorAccessMode(settings.defaultMode, floor)
+                      ],
                     }),
                   },
-                  {
-                    value: COLLAB_SESSION_ACCESS_MODE.OFF,
-                    label: modeLabels[COLLAB_SESSION_ACCESS_MODE.OFF],
-                  },
-                  {
-                    value: COLLAB_SESSION_ACCESS_MODE.METADATA_ONLY,
-                    label: modeLabels[COLLAB_SESSION_ACCESS_MODE.METADATA_ONLY],
-                  },
-                  {
-                    value: COLLAB_SESSION_ACCESS_MODE.FULL_REPLAY,
-                    label: modeLabels[COLLAB_SESSION_ACCESS_MODE.FULL_REPLAY],
-                  },
+                  ...ACCESS_MODE_LADDER.filter((mode) =>
+                    isAccessModeAtLeast(mode, floor)
+                  ).map((mode) => ({
+                    value: mode,
+                    label: modeLabels[mode],
+                  })),
                 ];
+                // A stale sub-floor override shows as its floored value (what
+                // actually gets pushed), never a now-hidden option.
+                const selectedMode = overrideMode
+                  ? floorAccessMode(overrideMode, floor)
+                  : USE_ORG_DEFAULT;
                 return (
                   <div
                     key={org.orgId}
@@ -184,7 +201,7 @@ const CloudSyncLevelDialog: React.FC<CloudSyncLevelDialogProps> = ({
                     <span className="text-[13px] text-text-1">{org.name}</span>
                     <div className="flex items-center gap-2">
                       <Select
-                        value={overrideMode ?? USE_ORG_DEFAULT}
+                        value={selectedMode}
                         options={modeOptions}
                         onChange={(value) => handleModeChange(org.orgId, value)}
                         size="small"
@@ -204,6 +221,17 @@ const CloudSyncLevelDialog: React.FC<CloudSyncLevelDialogProps> = ({
                         dataTestId={`session-sync-level-visibility-${org.orgId}`}
                       />
                     </div>
+                    {floor !== COLLAB_SESSION_ACCESS_MODE.OFF ? (
+                      // Admin policy: this org mandates a minimum sharing level.
+                      <span
+                        className="text-[11px] text-warning-6"
+                        data-testid={`session-sync-level-floor-note-${org.orgId}`}
+                      >
+                        {t("cloud.syncLevel.floorNote", {
+                          mode: modeLabels[floor],
+                        })}
+                      </span>
+                    ) : null}
                     {tagged ? (
                       // Tagged ("moved") sessions never drop below metadata:
                       // the engine floors effective-off to metadata_only so

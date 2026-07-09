@@ -49,9 +49,11 @@
  * stretches the SAME chain to `HIDDEN_PASS_INTERVAL_MS`, and the
  * `visibilitychange` back to visible snaps it back with one immediate pass.
  */
+import { getImportedHistorySourceBySessionId } from "@src/api/tauri/externalHistory";
 import Message from "@src/components/Message";
 import { eventStoreProxy } from "@src/engines/SessionCore/core/store/EventStoreProxy";
 import type { SessionEvent } from "@src/engines/SessionCore/core/types";
+import { processChunksRust } from "@src/engines/SessionCore/ingestion/rustBridge";
 import { createLogger } from "@src/hooks/logger";
 import i18n from "@src/i18n";
 import { createCollabAvatarIdentity } from "@src/store/collaboration/protocol";
@@ -68,6 +70,7 @@ import type {
 import { sessionsAtom } from "@src/store/session/sessionAtom/atoms";
 import type { Session } from "@src/store/session/sessionAtom/types";
 import type { getInstrumentedStore } from "@src/util/core/state/instrumentedStore";
+import { isExternalHistorySession } from "@src/util/session/sessionDispatch";
 
 import {
   createDefaultAccessSettings,
@@ -101,6 +104,7 @@ import { ORG2_CLOUD_EXPECTED_SCHEMA_VERSION, getCloudEndpoint } from "./config";
 import type { CloudPushAccess } from "./org2CloudAccessSettings";
 import {
   org2CloudAccessSettingsAtom,
+  org2CloudSharingFloorAtom,
   resolveCloudPushAccess,
 } from "./org2CloudAccessSettings";
 import type { Org2CloudAuthState } from "./org2CloudAuthAtom";
@@ -162,6 +166,18 @@ const EVENTS_CLEAN_TTL_MS = 10 * 60_000;
 const SCHEMA_MISMATCH_REPROBE_MS = 5 * 60_000;
 /** Collab-state delta cursor safety overlap (mirrors CollabSyncEngine §9.4). */
 const CURSOR_OVERLAP_MS = 2_000;
+
+/**
+ * Inbound (cloud→local) fallback cadence. Since inbound pulls are now driven
+ * by Supabase Realtime (useOrg2CloudRealtime), the recurring pass only performs
+ * the inbound planes (repo scopes / projects+work-items / comment-tasks) as an
+ * eventual-consistency SAFETY NET — for when the socket is down, an event was
+ * missed, or the custom backend has no Realtime. Outbound push is UNAFFECTED:
+ * it stays event-driven (es:changed) with the full-cadence pass as its own
+ * safety net. A Realtime invalidation (`invalidateOrgInbound`) bypasses this
+ * gate so a live event still triggers an immediate inbound pull.
+ */
+const INBOUND_FALLBACK_INTERVAL_MS = 5 * 60_000;
 
 /** Client seam so tests inject fetch-free fakes. */
 export type Org2CloudSyncClientDeps = Pick<
@@ -264,9 +280,14 @@ export function buildCloudSessionMetadata(
 
 /** True for local sessions that may ever be pushed to the cloud. */
 export function isCloudPushCandidate(session: Session): boolean {
-  // Imported teammate copies / external history must never round-trip back
-  // out under our user id (same guard as the self-hosted engine).
-  return session.category !== "external_history" && !session.importedFrom;
+  // Only IMPORTED TEAMMATE COPIES are excluded: a session pulled from the
+  // cloud (`importedFrom` set) must never round-trip back out under our user
+  // id — it already lives in the cloud under its original owner. The user's
+  // OWN external history (imported Claude Code / Cursor / … CLI sessions,
+  // category "external_history", NO importedFrom) IS shareable: its full
+  // transcript is loaded from the source adapter at push time (see
+  // `loadPushEvents`), so teammates get real replay, not just metadata.
+  return !session.importedFrom;
 }
 
 export class Org2CloudSyncEngine {
@@ -279,6 +300,10 @@ export class Org2CloudSyncEngine {
   private eventStoreUnsubscribe: (() => void) | null = null;
   private passRunning = false;
   private passDirty = false;
+  /** Last time the inbound planes were pulled (fallback-cadence gate). */
+  private lastInboundPassAtMs = 0;
+  /** Set by a Realtime invalidation so the next pass runs inbound now. */
+  private forceInboundNextPass = false;
   /** Orgs backed off after quota/disabled errors (until next start()). */
   private readonly backedOffOrgIds = new Set<string>();
   /** Orgs already warned about (toast fires exactly once per start()). */
@@ -396,6 +421,8 @@ export class Org2CloudSyncEngine {
     this.schemaMismatchToastedUrls.clear();
     this.passRunning = false;
     this.passDirty = false;
+    this.lastInboundPassAtMs = 0;
+    this.forceInboundNextPass = false;
     this.store = null;
   }
 
@@ -419,6 +446,31 @@ export class Org2CloudSyncEngine {
         void this.runSyncPass();
       }
     }
+  }
+
+  /**
+   * Realtime-invalidation seam. A Postgres-changes event on an org's inbound
+   * planes (projects / work-items / comment-tasks) means "re-pull now". Drop
+   * the once-per-start full-listing latches and the repo-scope TTL for the
+   * affected org (or ALL orgs when `orgId` is omitted — the reconnect case,
+   * where events may have been missed while the socket was down) so the next
+   * pass performs a COMPLETE listing that can observe server-side tombstones,
+   * then run a pass immediately. Reuses every existing cursor / LWW / apply
+   * path — realtime only changes WHEN a pull happens, never HOW.
+   */
+  invalidateOrgInbound(orgId?: string): void {
+    if (!this.started) return;
+    if (orgId) {
+      this.fullCollabStateOrgIds.delete(orgId);
+      this.fullCommentTaskOrgIds.delete(orgId);
+      this.scopeHydratedAtMs.delete(orgId);
+    } else {
+      this.fullCollabStateOrgIds.clear();
+      this.fullCommentTaskOrgIds.clear();
+      this.scopeHydratedAtMs.clear();
+    }
+    this.forceInboundNextPass = true;
+    void this.runSyncPass();
   }
 
   private schedulePass(delayMs: number): void {
@@ -500,6 +552,10 @@ export class Org2CloudSyncEngine {
     // re-push can never rebuild metadata "from defaults" and silently flip
     // a session back to org/full_replay.
     const accessByOrg = store.get(org2CloudAccessSettingsAtom);
+    // Admin sharing floor mirror (0002), re-read every pass like the ladder:
+    // the effective per-session mode is raised to at least the org's floor
+    // before it goes on the wire (the server backstops this).
+    const floorByOrg = store.get(org2CloudSharingFloorAtom);
     // An org with no repo scopes still syncs if a session was explicitly
     // tagged ("moved") into it — the tag is an org membership signal too.
     const orgsWithTaggedSessions = taggedCloudOrgIds(tags);
@@ -584,7 +640,8 @@ export class Org2CloudSyncEngine {
         const access = resolveCloudPushAccess(
           accessByOrg[org.orgId],
           session.session_id,
-          tagged
+          tagged,
+          floorByOrg[org.orgId]
         );
         if (!access) {
           // Effective-off and NOT tagged: the ladder grants nothing this
@@ -635,44 +692,62 @@ export class Org2CloudSyncEngine {
     // scopes nor tagged sessions still syncs its project plane. Only the
     // local toggle and this run's backoff (which the session loop above may
     // have just set) gate it.
-    for (const org of orgs) {
-      if (this.generation !== generation) return;
-      if (getCloudEndpoint().supabaseUrl !== passSupabaseUrl) return;
-      if (enabledByOrg[org.orgId] === false) continue;
-      if (this.backedOffOrgIds.has(org.orgId)) continue;
-      try {
-        await this.syncOrgProjects(fresh, org, generation);
-      } catch (error) {
+    //
+    // Inbound-fallback gate: these two planes (projects+work-items and comment
+    // tasks below) are now Realtime-driven (useOrg2CloudRealtime →
+    // invalidateOrgInbound). On an ordinary recurring pass they run only as a
+    // safety net at INBOUND_FALLBACK_INTERVAL_MS cadence; a Realtime
+    // invalidation sets forceInboundNextPass so a live event pulls immediately.
+    // The outbound push loop above is unaffected and runs every pass.
+    const nowMs = Date.now();
+    const runInbound =
+      this.forceInboundNextPass ||
+      nowMs - this.lastInboundPassAtMs >= INBOUND_FALLBACK_INTERVAL_MS;
+    this.forceInboundNextPass = false;
+    if (runInbound) {
+      this.lastInboundPassAtMs = nowMs;
+      for (const org of orgs) {
         if (this.generation !== generation) return;
-        if (this.isBackoffError(error)) {
-          this.backOffOrg(org.orgId, error);
-          continue;
+        if (getCloudEndpoint().supabaseUrl !== passSupabaseUrl) return;
+        if (enabledByOrg[org.orgId] === false) continue;
+        if (this.backedOffOrgIds.has(org.orgId)) continue;
+        try {
+          await this.syncOrgProjects(fresh, org, generation);
+        } catch (error) {
+          if (this.generation !== generation) return;
+          if (this.isBackoffError(error)) {
+            this.backOffOrg(org.orgId, error);
+            continue;
+          }
+          log.warn(`cloud project sync failed for org ${org.orgId}:`, error);
         }
-        log.warn(`cloud project sync failed for org ${org.orgId}:`, error);
       }
-    }
 
-    // Comment agent tasks (agent-pickup Phase 5), AFTER the project plane.
-    // Org-wide like work items — task visibility mirrors the session-listing
-    // predicate SERVER-side, so no client-side scope selection here either.
-    // The `isBackoffError` classification is kept for consistency with the
-    // other planes even though `cloud_list_comment_tasks` can only raise
-    // membership/org errors — never ORG2_QUOTA_EXCEEDED (0002 rule: quota
-    // exists only on the human-affordance create RPC).
-    for (const org of orgs) {
-      if (this.generation !== generation) return;
-      if (getCloudEndpoint().supabaseUrl !== passSupabaseUrl) return;
-      if (enabledByOrg[org.orgId] === false) continue;
-      if (this.backedOffOrgIds.has(org.orgId)) continue;
-      try {
-        await this.syncCommentTasks(fresh, org, generation);
-      } catch (error) {
+      // Comment agent tasks (agent-pickup Phase 5), AFTER the project plane.
+      // Org-wide like work items — task visibility mirrors the session-listing
+      // predicate SERVER-side, so no client-side scope selection here either.
+      // The `isBackoffError` classification is kept for consistency with the
+      // other planes even though `cloud_list_comment_tasks` can only raise
+      // membership/org errors — never ORG2_QUOTA_EXCEEDED (0002 rule: quota
+      // exists only on the human-affordance create RPC).
+      for (const org of orgs) {
         if (this.generation !== generation) return;
-        if (this.isBackoffError(error)) {
-          this.backOffOrg(org.orgId, error);
-          continue;
+        if (getCloudEndpoint().supabaseUrl !== passSupabaseUrl) return;
+        if (enabledByOrg[org.orgId] === false) continue;
+        if (this.backedOffOrgIds.has(org.orgId)) continue;
+        try {
+          await this.syncCommentTasks(fresh, org, generation);
+        } catch (error) {
+          if (this.generation !== generation) return;
+          if (this.isBackoffError(error)) {
+            this.backOffOrg(org.orgId, error);
+            continue;
+          }
+          log.warn(
+            `cloud comment-task sync failed for org ${org.orgId}:`,
+            error
+          );
         }
-        log.warn(`cloud comment-task sync failed for org ${org.orgId}:`, error);
       }
     }
   }
@@ -1069,6 +1144,30 @@ export class Org2CloudSyncEngine {
     this.lastPushedMetadataHashes.set(key, hash);
   }
 
+  /**
+   * The full event transcript to upload for a session.
+   *
+   * Native sessions read the persisted (SQLite-cached) ORG2 event stream. But
+   * the user's OWN external history (imported Claude Code / Cursor / Codex /
+   * … CLI sessions) has NO persisted stream — its events are reconstructed on
+   * demand from each tool's own store into a WINDOWED in-memory view, so
+   * `getPersistedEvents` returns [] for them and a full_replay push would
+   * silently ship nothing. For those we read the COMPLETE (non-windowed)
+   * transcript straight from the source adapter at push time, so shared
+   * external sessions replay in full for teammates. Imported teammate copies
+   * never reach here (excluded by `isCloudPushCandidate`).
+   */
+  private async loadPushEvents(sessionId: string): Promise<SessionEvent[]> {
+    if (isExternalHistorySession(sessionId)) {
+      const source = getImportedHistorySourceBySessionId(sessionId);
+      if (!source) return [];
+      const chunks = await source.loadChunks(sessionId);
+      if (!Array.isArray(chunks) || chunks.length === 0) return [];
+      return processChunksRust(chunks, sessionId);
+    }
+    return eventStoreProxy.getPersistedEvents(sessionId);
+  }
+
   private async pushSession(
     auth: Org2CloudAuthState,
     orgId: string,
@@ -1107,7 +1206,7 @@ export class Org2CloudSyncEngine {
       return;
     }
     const stampAtRead = this.eventActivityStamps.get(sessionId) ?? 0;
-    const events = await eventStoreProxy.getPersistedEvents(sessionId);
+    const events = await this.loadPushEvents(sessionId);
     const cursor = this.getCursor(orgId, sessionId);
     if (!cursor && events.length === 0) return;
     if (cursor && events.length < cursor.pushedCount) {

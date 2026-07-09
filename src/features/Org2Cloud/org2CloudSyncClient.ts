@@ -17,7 +17,10 @@ import { z } from "zod/v4";
 
 import type { SessionEvent } from "@src/engines/SessionCore/core/types";
 import { RemoteTeammateSessionMetadataSchema } from "@src/store/collaboration/protocol";
-import type { RemoteTeammateSessionMetadata } from "@src/store/collaboration/types";
+import type {
+  CollabSessionAccessMode,
+  RemoteTeammateSessionMetadata,
+} from "@src/store/collaboration/types";
 
 import type { SessionEventsSegmentInput } from "../TeamCollaboration/sync/CollabSyncBackend";
 import {
@@ -205,6 +208,23 @@ export async function setOrgRepoScopes(
   await callSyncRpc("cloud_set_org_repo_scopes", accessToken, {
     p_org_id: orgId,
     scopes,
+  });
+}
+
+/**
+ * Admin-only (0002): set the org sharing FLOOR — the minimum access mode a
+ * member may share a session at ('off' | 'metadata_only' | 'full_replay').
+ * Throws Org2CloudSyncError on failure (ORG2_ADMIN_REQUIRED for non-admins,
+ * ORG2_VALIDATION for a bad value).
+ */
+export async function setOrgSharingFloor(
+  accessToken: string,
+  orgId: string,
+  floor: CollabSessionAccessMode
+): Promise<void> {
+  await callSyncRpc("cloud_set_org_sharing_floor", accessToken, {
+    p_org_id: orgId,
+    p_floor: floor,
   });
 }
 
